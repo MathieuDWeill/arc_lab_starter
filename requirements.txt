@@ -1,0 +1,5 @@
+numpy>=1.24
+onnx>=1.16
+onnxruntime>=1.17
+matplotlib>=3.7
+streamlit>=1.34
