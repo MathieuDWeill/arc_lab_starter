@@ -777,10 +777,10 @@ def _gen_gravity(task: dict) -> Iterable[Optional[RuleResult]]:
             if _match_pairs(train, fn):
                 yield _rule(
                     'search_gravity_diagnostic',
-                    {'kind': 'gravity', 'direction': direction, 'color': color},
+                    {'kind': 'gravity_compact', 'direction': direction, 'color': color},
                     fn,
-                    f'diagnostic train-fit gravity direction={direction}, color={color}; no safe dynamic exporter',
-                    export_kind='diagnostic',
+                    f'gravity direction={direction}, color={color}',
+                    export_kind='spatial',
                 )
             else:
                 yield None

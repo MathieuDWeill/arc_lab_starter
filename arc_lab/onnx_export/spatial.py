@@ -189,14 +189,20 @@ def _sum_nodes(nodes: list[Any], names: list[str], dst: str) -> None:
         nodes.append(helper.make_node('Identity', [cur], [dst]))
 
 
-def _gravity_compact_subgraph(nodes: list[Any], inits: list[Any], h: int, w: int, direction: str) -> str:
+def _gravity_compact_subgraph(nodes: list[Any], inits: list[Any], h: int, w: int, direction: str, color: int | None = None) -> str:
     n, i = _slice_node('input', 'gx', [0, 0, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
     nodes.append(n); inits.extend(i)
-    n, i = _slice_node('gx', 'gnzch', [0, 1, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
-    nodes.append(n); inits.extend(i)
-    inits.append(_init('gaxc', [1]))
-    nodes.append(helper.make_node('ReduceSum', ['gnzch', 'gaxc'], ['gas'], keepdims=1))
-    _greater_zero(nodes, inits, 'gas', 'ga', 0.0)
+    if color is None:
+        # All nonzero channels contribute to gravity movement
+        n, i = _slice_node('gx', 'gnzch', [0, 1, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
+        nodes.append(n); inits.extend(i)
+        inits.append(_init('gaxc', [1]))
+        nodes.append(helper.make_node('ReduceSum', ['gnzch', 'gaxc'], ['gas'], keepdims=1))
+        _greater_zero(nodes, inits, 'gas', 'ga', 0.0)
+    else:
+        # Only specific color channel moves
+        _slice_channel(nodes, inits, color, 'gac_raw')
+        _greater_zero(nodes, inits, 'gac_raw', 'ga', 0.0)
     nodes.append(helper.make_node('Transpose', ['ga'], ['gatr'], perm=[0, 1, 3, 2]))
     mat = np.triu(np.ones((h, h), dtype=np.float32)) if direction == 'up' else np.tril(np.ones((h, h), dtype=np.float32))
     inits.append(numpy_helper.from_array(mat, name='gmat'))
@@ -299,6 +305,180 @@ def _symmetry_copy_subgraph(nodes: list[Any], inits: list[Any], src: str, h: int
     nodes.append(helper.make_node('Sub', [f'{prefix}one', f'{prefix}mall'], [f'{prefix}keep']))
     nodes.append(helper.make_node('Mul', ['input', f'{prefix}keep'], [f'{prefix}base']))
     nodes.append(helper.make_node('Add', [f'{prefix}base', f'{prefix}add'], [f'{prefix}out']))
+    return f'{prefix}out'
+
+
+def _symmetry_copy_canvas_subgraph(nodes: list[Any], inits: list[Any], src: str, h: int, w: int, axis: str, bg: int, mode: str, prefix: str) -> str:
+    """Mirror-copy within the top-left h x w window of a 30x30 canvas."""
+    n, i = _slice_node(src, f'{prefix}win', [0, 0, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
+    nodes.append(n); inits.extend(i)
+    if axis == 'horizontal':
+        n, i = _gather_node(f'{prefix}win', f'{prefix}r', 2, np.arange(h - 1, -1, -1, dtype=np.int64))
+        nodes.append(n); inits.append(i)
+    elif axis == 'vertical':
+        n, i = _gather_node(f'{prefix}win', f'{prefix}r', 3, np.arange(w - 1, -1, -1, dtype=np.int64))
+        nodes.append(n); inits.append(i)
+    else:
+        raise ValueError(f'Unsupported canvas symmetry axis: {axis}')
+    pads = [0, 0, 0, 0, 0, 0, 30 - h, 30 - w]
+    nodes.append(helper.make_node('Pad', [f'{prefix}r', f'{prefix}p', f'{prefix}v'], [f'{prefix}ref30'], mode='constant'))
+    inits.extend([_init(f'{prefix}p', pads), numpy_helper.from_array(np.asarray(0.0, dtype=np.float32), name=f'{prefix}v')])
+    n, i = _slice_node(src, f'{prefix}ibg', [0, bg, 0, 0], [1, bg + 1, 30, 30], [0, 1, 2, 3])
+    nodes.append(n); inits.extend(i)
+    n, i = _slice_node(f'{prefix}ref30', f'{prefix}rbg', [0, bg, 0, 0], [1, bg + 1, 30, 30], [0, 1, 2, 3])
+    nodes.append(n); inits.extend(i)
+    inits.append(numpy_helper.from_array(np.asarray(1.0, dtype=np.float32), name=f'{prefix}one'))
+    nodes.append(helper.make_node('Sub', [f'{prefix}one', f'{prefix}rbg'], [f'{prefix}rn']))
+    if mode == 'fill_background':
+        nodes.append(helper.make_node('Mul', [f'{prefix}ibg', f'{prefix}rn'], [f'{prefix}m']))
+    elif mode == 'overwrite':
+        nodes.append(helper.make_node('Identity', [f'{prefix}rn'], [f'{prefix}m']))
+    else:
+        raise ValueError(f'Unsupported symmetry mode: {mode}')
+    nodes.append(helper.make_node('Mul', [f'{prefix}ref30', f'{prefix}m'], [f'{prefix}add']))
+    inits.append(numpy_helper.from_array(np.ones((1, 10, 1, 1), dtype=np.float32), name=f'{prefix}allc'))
+    nodes.append(helper.make_node('Mul', [f'{prefix}m', f'{prefix}allc'], [f'{prefix}mall']))
+    nodes.append(helper.make_node('Sub', [f'{prefix}one', f'{prefix}mall'], [f'{prefix}keep']))
+    nodes.append(helper.make_node('Mul', [src, f'{prefix}keep'], [f'{prefix}base']))
+    nodes.append(helper.make_node('Add', [f'{prefix}base', f'{prefix}add'], [f'{prefix}out']))
+    return f'{prefix}out'
+
+
+def _nonzero_bbox_vectors(nodes: list[Any], inits: list[Any], prefix: str) -> tuple[str, str]:
+    n, i = _slice_node('input', f'{prefix}nzch', [0, 1, 0, 0], [1, 10, 30, 30], [0, 1, 2, 3])
+    nodes.append(n); inits.extend(i)
+    inits.append(_init(f'{prefix}axc', [1]))
+    nodes.append(helper.make_node('ReduceSum', [f'{prefix}nzch', f'{prefix}axc'], [f'{prefix}sum'], keepdims=0))
+    _greater_zero(nodes, inits, f'{prefix}sum', f'{prefix}nz', 0.0)
+    inits.append(_init(f'{prefix}axcols', [2]))
+    nodes.append(helper.make_node('ReduceSum', [f'{prefix}nz', f'{prefix}axcols'], [f'{prefix}rowsum'], keepdims=0))
+    inits.append(_init(f'{prefix}axrows', [1]))
+    nodes.append(helper.make_node('ReduceSum', [f'{prefix}nz', f'{prefix}axrows'], [f'{prefix}colsum'], keepdims=0))
+    _greater_zero(nodes, inits, f'{prefix}rowsum', f'{prefix}rowany', 0.0)
+    _greater_zero(nodes, inits, f'{prefix}colsum', f'{prefix}colany', 0.0)
+    lower = np.tril(np.ones((30, 30), dtype=np.float32))
+    upper = np.triu(np.ones((30, 30), dtype=np.float32))
+    inits.append(numpy_helper.from_array(lower, name=f'{prefix}low'))
+    inits.append(numpy_helper.from_array(upper, name=f'{prefix}up'))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}rowany', f'{prefix}low'], [f'{prefix}rpre']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}rowany', f'{prefix}up'], [f'{prefix}rsuf']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}colany', f'{prefix}low'], [f'{prefix}cpre']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}colany', f'{prefix}up'], [f'{prefix}csuf']))
+    nodes.append(helper.make_node('Mul', [f'{prefix}rpre', f'{prefix}rsuf'], [f'{prefix}rboth']))
+    nodes.append(helper.make_node('Mul', [f'{prefix}cpre', f'{prefix}csuf'], [f'{prefix}cboth']))
+    _greater_zero(nodes, inits, f'{prefix}rboth', f'{prefix}rowinside', 0.0)
+    _greater_zero(nodes, inits, f'{prefix}cboth', f'{prefix}colinside', 0.0)
+    return f'{prefix}rowinside', f'{prefix}colinside'
+
+
+def _bbox_vectors_from_mask(nodes: list[Any], inits: list[Any], mask: str, prefix: str) -> tuple[str, str]:
+    inits.append(_init(f'{prefix}axcols', [3]))
+    nodes.append(helper.make_node('ReduceSum', [mask, f'{prefix}axcols'], [f'{prefix}rowsum4'], keepdims=0))
+    inits.append(_init(f'{prefix}axrows', [2]))
+    nodes.append(helper.make_node('ReduceSum', [mask, f'{prefix}axrows'], [f'{prefix}colsum4'], keepdims=0))
+    inits.append(_init(f'{prefix}squeeze', [1]))
+    nodes.append(helper.make_node('ReduceSum', [f'{prefix}rowsum4', f'{prefix}squeeze'], [f'{prefix}rowsum'], keepdims=0))
+    nodes.append(helper.make_node('ReduceSum', [f'{prefix}colsum4', f'{prefix}squeeze'], [f'{prefix}colsum'], keepdims=0))
+    _greater_zero(nodes, inits, f'{prefix}rowsum', f'{prefix}rowany', 0.0)
+    _greater_zero(nodes, inits, f'{prefix}colsum', f'{prefix}colany', 0.0)
+    lower = np.tril(np.ones((30, 30), dtype=np.float32))
+    upper = np.triu(np.ones((30, 30), dtype=np.float32))
+    inits.append(numpy_helper.from_array(lower, name=f'{prefix}low'))
+    inits.append(numpy_helper.from_array(upper, name=f'{prefix}up'))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}rowany', f'{prefix}low'], [f'{prefix}rpre']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}rowany', f'{prefix}up'], [f'{prefix}rsuf']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}colany', f'{prefix}low'], [f'{prefix}cpre']))
+    nodes.append(helper.make_node('MatMul', [f'{prefix}colany', f'{prefix}up'], [f'{prefix}csuf']))
+    nodes.append(helper.make_node('Mul', [f'{prefix}rpre', f'{prefix}rsuf'], [f'{prefix}rboth']))
+    nodes.append(helper.make_node('Mul', [f'{prefix}cpre', f'{prefix}csuf'], [f'{prefix}cboth']))
+    _greater_zero(nodes, inits, f'{prefix}rboth', f'{prefix}rowinside', 0.0)
+    _greater_zero(nodes, inits, f'{prefix}cboth', f'{prefix}colinside', 0.0)
+    return f'{prefix}rowinside', f'{prefix}colinside'
+
+
+def _largest_color_source(nodes: list[Any], inits: list[Any], prefix: str) -> str:
+    terms = []
+    masks = []
+    for color in range(1, 10):
+        n, i = _slice_node('input', f'{prefix}c{color}', [0, color, 0, 0], [1, color + 1, 30, 30], [0, 1, 2, 3])
+        nodes.append(n); inits.extend(i)
+        inits.append(_init(f'{prefix}ax{color}', [2, 3]))
+        nodes.append(helper.make_node('ReduceSum', [f'{prefix}c{color}', f'{prefix}ax{color}'], [f'{prefix}cnt{color}'], keepdims=1))
+    for color in range(1, 10):
+        comps = []
+        for other in range(1, 10):
+            nodes.append(helper.make_node('GreaterOrEqual', [f'{prefix}cnt{color}', f'{prefix}cnt{other}'], [f'{prefix}ge{color}_{other}b']))
+            nodes.append(helper.make_node('Cast', [f'{prefix}ge{color}_{other}b'], [f'{prefix}ge{color}_{other}'], to=TensorProto.FLOAT))
+            comps.append(f'{prefix}ge{color}_{other}')
+        cur = comps[0]
+        for idx, comp in enumerate(comps[1:], 1):
+            nodes.append(helper.make_node('Mul', [cur, comp], [f'{prefix}sel{color}_{idx}']))
+            cur = f'{prefix}sel{color}_{idx}'
+        nodes.append(helper.make_node('Mul', [f'{prefix}c{color}', cur], [f'{prefix}m{color}']))
+        masks.append(f'{prefix}m{color}')
+        vec = np.zeros((1, 10, 1, 1), dtype=np.float32)
+        vec[0, color, 0, 0] = 1.0
+        inits.append(numpy_helper.from_array(vec, name=f'{prefix}v{color}'))
+        nodes.append(helper.make_node('Mul', [f'{prefix}m{color}', f'{prefix}v{color}'], [f'{prefix}t{color}']))
+        terms.append(f'{prefix}t{color}')
+    _sum_nodes(nodes, masks, f'{prefix}mask')
+    inits.append(numpy_helper.from_array(np.asarray(1.0, dtype=np.float32), name=f'{prefix}one'))
+    nodes.append(helper.make_node('Sub', [f'{prefix}one', f'{prefix}mask'], [f'{prefix}notmask']))
+    zvec = np.zeros((1, 10, 1, 1), dtype=np.float32)
+    zvec[0, 0, 0, 0] = 1.0
+    inits.append(numpy_helper.from_array(zvec, name=f'{prefix}zv'))
+    nodes.append(helper.make_node('Mul', [f'{prefix}notmask', f'{prefix}zv'], [f'{prefix}zero']))
+    terms.append(f'{prefix}zero')
+    _sum_nodes(nodes, terms, f'{prefix}src')
+    return f'{prefix}src'
+
+
+def _rank_compact_axis(nodes: list[Any], inits: list[Any], src: str, inside: str, axis: str, prefix: str, reverse: bool = False) -> str:
+    upper = np.triu(np.ones((30, 30), dtype=np.float32))
+    inits.append(numpy_helper.from_array(upper, name=f'{prefix}rankm'))
+    nodes.append(helper.make_node('MatMul', [inside, f'{prefix}rankm'], [f'{prefix}rank']))
+    if reverse:
+        inits.append(_init(f'{prefix}tax', [1]))
+        nodes.append(helper.make_node('ReduceSum', [inside, f'{prefix}tax'], [f'{prefix}total'], keepdims=1))
+    terms = []
+    for dest in range(30):
+        if reverse:
+            inits.append(numpy_helper.from_array(np.asarray(dest + 0.5, dtype=np.float32), name=f'{prefix}lo{dest}'))
+            inits.append(numpy_helper.from_array(np.asarray(dest - 0.5, dtype=np.float32), name=f'{prefix}hi{dest}'))
+            nodes.append(helper.make_node('Sub', [f'{prefix}total', f'{prefix}lo{dest}'], [f'{prefix}lot{dest}']))
+            nodes.append(helper.make_node('Sub', [f'{prefix}total', f'{prefix}hi{dest}'], [f'{prefix}hit{dest}']))
+            nodes.append(helper.make_node('Greater', [f'{prefix}rank', f'{prefix}lot{dest}'], [f'{prefix}gb{dest}']))
+            nodes.append(helper.make_node('Cast', [f'{prefix}gb{dest}'], [f'{prefix}g{dest}'], to=TensorProto.FLOAT))
+            nodes.append(helper.make_node('Less', [f'{prefix}rank', f'{prefix}hit{dest}'], [f'{prefix}lb{dest}']))
+            nodes.append(helper.make_node('Cast', [f'{prefix}lb{dest}'], [f'{prefix}l{dest}'], to=TensorProto.FLOAT))
+        else:
+            _greater_zero(nodes, inits, f'{prefix}rank', f'{prefix}g{dest}', dest + 0.5)
+            _less_than(nodes, inits, f'{prefix}rank', f'{prefix}l{dest}', dest + 1.5)
+        nodes.append(helper.make_node('Mul', [f'{prefix}g{dest}', f'{prefix}l{dest}'], [f'{prefix}eq{dest}']))
+        nodes.append(helper.make_node('Mul', [f'{prefix}eq{dest}', inside], [f'{prefix}sel{dest}']))
+        if axis == 'row':
+            inits.append(_init(f'{prefix}s{dest}shape', [1, 1, 1, 30]))
+            nodes.append(helper.make_node('Reshape', [f'{prefix}sel{dest}', f'{prefix}s{dest}shape'], [f'{prefix}s{dest}4']))
+            nodes.append(helper.make_node('Transpose', [src], [f'{prefix}t{dest}'], perm=[0, 1, 3, 2]))
+            nodes.append(helper.make_node('Mul', [f'{prefix}t{dest}', f'{prefix}s{dest}4'], [f'{prefix}m{dest}']))
+            inits.append(_init(f'{prefix}ax{dest}', [3]))
+            nodes.append(helper.make_node('ReduceSum', [f'{prefix}m{dest}', f'{prefix}ax{dest}'], [f'{prefix}red{dest}'], keepdims=1))
+            nodes.append(helper.make_node('Transpose', [f'{prefix}red{dest}'], [f'{prefix}line{dest}'], perm=[0, 1, 3, 2]))
+            pads = [0, 0, dest, 0, 0, 0, 30 - dest - 1, 0]
+        elif axis == 'col':
+            inits.append(_init(f'{prefix}s{dest}shape', [1, 1, 1, 30]))
+            nodes.append(helper.make_node('Reshape', [f'{prefix}sel{dest}', f'{prefix}s{dest}shape'], [f'{prefix}s{dest}4']))
+            nodes.append(helper.make_node('Mul', [src, f'{prefix}s{dest}4'], [f'{prefix}m{dest}']))
+            inits.append(_init(f'{prefix}ax{dest}', [3]))
+            nodes.append(helper.make_node('ReduceSum', [f'{prefix}m{dest}', f'{prefix}ax{dest}'], [f'{prefix}line{dest}'], keepdims=1))
+            pads = [0, 0, 0, dest, 0, 0, 0, 30 - dest - 1]
+        else:
+            raise ValueError(f'Unsupported compact axis: {axis}')
+        inits.append(_init(f'{prefix}pad{dest}', pads))
+        inits.append(numpy_helper.from_array(np.asarray(0.0, dtype=np.float32), name=f'{prefix}pv{dest}'))
+        nodes.append(helper.make_node('Pad', [f'{prefix}line{dest}', f'{prefix}pad{dest}', f'{prefix}pv{dest}'], [f'{prefix}term{dest}'], mode='constant'))
+        terms.append(f'{prefix}term{dest}')
+    _sum_nodes(nodes, terms, f'{prefix}out')
     return f'{prefix}out'
 
 
@@ -422,6 +602,31 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
         inits.extend([_init('p', pads), numpy_helper.from_array(np.asarray(0.0, dtype=np.float32), name='v')])
         nodes.append(helper.make_node('Add', ['y', 'm'], ['output']))
         inits.append(numpy_helper.from_array(_pad_fill_mask(h, w, oh, ow, r0, c0, bg), name='m'))
+    elif kind == 'pad_symmetry_pipeline':
+        r0, c0 = int(params['r0']), int(params['c0'])
+        oh, ow = int(params['oh']), int(params['ow'])
+        bg = int(params.get('bg', 0))
+        n, i = _slice_node('input', 'x', [0, 0, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
+        nodes.append(n); inits.extend(i)
+        pads = [0, 0, r0, c0, 0, 0, 30 - r0 - h, 30 - c0 - w]
+        nodes.append(helper.make_node('Pad', ['x', 'p', 'v'], ['padded0'], mode='constant'))
+        inits.extend([_init('p', pads), numpy_helper.from_array(np.asarray(0.0, dtype=np.float32), name='v')])
+        inits.append(numpy_helper.from_array(_pad_fill_mask(h, w, oh, ow, r0, c0, bg), name='pm'))
+        nodes.append(helper.make_node('Add', ['padded0', 'pm'], ['padded']))
+        cur = 'padded'
+        for idx, op in enumerate(params['ops']):
+            cur = _symmetry_copy_canvas_subgraph(
+                nodes,
+                inits,
+                cur,
+                oh,
+                ow,
+                str(op['axis']),
+                int(op.get('bg', bg)),
+                str(op.get('mode', 'fill_background')),
+                f'ps{idx}',
+            )
+        nodes.append(helper.make_node('Identity', [cur], ['output']))
     elif kind == 'object_translate':
         r0, c0 = int(params['r0']), int(params['c0'])
         oh, ow = int(params['oh']), int(params['ow'])
@@ -490,6 +695,23 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
         _slice_channel(nodes, inits, 0, 'bbzero')
         nodes.append(helper.make_node('Mul', ['bbmask', 'bbzero'], ['bbm']))
         _compose_delta(nodes, inits, 'bbm', 0, fill)
+    elif kind == 'component_crop_nonzero':
+        rowinside, colinside = _nonzero_bbox_vectors(nodes, inits, 'cc')
+        row_compacted = _rank_compact_axis(nodes, inits, 'input', rowinside, 'row', 'ccr')
+        outn = _rank_compact_axis(nodes, inits, row_compacted, colinside, 'col', 'ccc')
+        nodes.append(helper.make_node('Identity', [outn], ['output']))
+    elif kind == 'component_crop_nonzero_symmetry':
+        axis = str(params['axis'])
+        rowinside, colinside = _nonzero_bbox_vectors(nodes, inits, 'cs')
+        row_compacted = _rank_compact_axis(nodes, inits, 'input', rowinside, 'row', 'csr', reverse=(axis == 'horizontal'))
+        outn = _rank_compact_axis(nodes, inits, row_compacted, colinside, 'col', 'csc', reverse=(axis == 'vertical'))
+        nodes.append(helper.make_node('Identity', [outn], ['output']))
+    elif kind == 'component_crop_largest_color':
+        src = _largest_color_source(nodes, inits, 'lc')
+        rowinside, colinside = _bbox_vectors_from_mask(nodes, inits, 'lcmask', 'lcb')
+        row_compacted = _rank_compact_axis(nodes, inits, src, rowinside, 'row', 'lcr')
+        outn = _rank_compact_axis(nodes, inits, row_compacted, colinside, 'col', 'lcc')
+        nodes.append(helper.make_node('Identity', [outn], ['output']))
     elif kind == 'flood_fill_regions':
         fill = int(params['fill'])
         _flood_fill_mask(nodes, inits, 'ffholes')
@@ -512,9 +734,10 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
         _compose_delta(nodes, inits, 'crm', src, dst)
     elif kind == 'gravity_compact':
         direction = str(params['direction'])
+        color = params.get('color')
         if direction not in {'up', 'down'}:
             raise ValueError(f'Unsupported gravity direction: {direction}')
-        outn = _gravity_compact_subgraph(nodes, inits, h, w, direction)
+        outn = _gravity_compact_subgraph(nodes, inits, h, w, direction, color=color)
         n, i = _pad_to_30(outn, h, w)
         nodes.append(n); inits.extend(i)
     elif kind == 'symmetry_square_variable':

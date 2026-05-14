@@ -274,6 +274,170 @@ def find_gravity_compact_static(task: Task) -> Optional[RuleResult]:
     return None
 
 
+def _symmetry_copy_array(a: np.ndarray, axis: str, bg: int, mode: str) -> np.ndarray:
+    if axis == 'horizontal':
+        reflected = a[::-1, :]
+    elif axis == 'vertical':
+        reflected = a[:, ::-1]
+    else:
+        raise ValueError(f'unsupported symmetry axis {axis}')
+    out = a.copy()
+    mask = reflected != bg
+    if mode == 'fill_background':
+        mask &= a == bg
+    out[mask] = reflected[mask]
+    return out
+
+
+def find_pad_symmetry_pipeline(task: Task) -> Optional[RuleResult]:
+    shapes = _constant_shapes(task)
+    if not shapes:
+        return None
+    in_shape, out_shape = shapes
+    h, w = in_shape
+    oh, ow = out_shape
+    if oh < h or ow < w:
+        return None
+    pairs = list(iter_pairs(task))
+    if not pairs:
+        return None
+
+    axis_sequences = [
+        ('horizontal',),
+        ('vertical',),
+        ('horizontal', 'vertical'),
+        ('vertical', 'horizontal'),
+    ]
+    for r0 in range(oh - h + 1):
+        for c0 in range(ow - w + 1):
+            for axes in axis_sequences:
+                for mode in ('fill_background', 'overwrite'):
+                    def fn(a: np.ndarray, r0=r0, c0=c0, axes=axes, mode=mode) -> np.ndarray:
+                        out = np.zeros((oh, ow), dtype=a.dtype)
+                        out[:, :] = 0
+                        out[r0:r0 + h, c0:c0 + w] = a[:h, :w]
+                        for axis in axes:
+                            out = _symmetry_copy_array(out, axis, 0, mode)
+                        return out
+
+                    if not _matches(task, fn):
+                        continue
+                    ops = [{'axis': axis, 'mode': mode, 'bg': 0} for axis in axes]
+                    reason = f'pad {h}x{w} at ({r0},{c0}) into {oh}x{ow}, then ' + ' then '.join(f'{axis} {mode} symmetry' for axis in axes)
+                    return _result(
+                        task,
+                        'pad_symmetry_pipeline',
+                        {
+                            'kind': 'pad_symmetry_pipeline',
+                            'h': h,
+                            'w': w,
+                            'oh': oh,
+                            'ow': ow,
+                            'r0': r0,
+                            'c0': c0,
+                            'bg': 0,
+                            'ops': ops,
+                            'reason': reason,
+                        },
+                        fn,
+                        reason,
+                    )
+    return None
+
+
+def find_component_crop_nonzero(task: Task) -> Optional[RuleResult]:
+    pairs = list(iter_pairs(task))
+    if not pairs:
+        return None
+    for pair in pairs:
+        if max(*_shape(pair['input']), *_shape(pair['output'])) > 30:
+            return None
+
+    def fn(a: np.ndarray) -> np.ndarray:
+        rows, cols = np.where(a != 0)
+        if rows.size == 0:
+            return a[:0, :0]
+        return a[int(rows.min()):int(rows.max()) + 1, int(cols.min()):int(cols.max()) + 1]
+
+    if not _matches(task, fn):
+        return None
+    reason = 'dynamic crop to bbox of all nonzero cells'
+    return _result(
+        task,
+        'component_crop_nonzero',
+        {'kind': 'component_crop_nonzero', 'h': 30, 'w': 30, 'reason': reason},
+        fn,
+        reason,
+    )
+
+
+def find_component_crop_symmetry_nonzero(task: Task) -> Optional[RuleResult]:
+    pairs = list(iter_pairs(task))
+    if not pairs:
+        return None
+    for pair in pairs:
+        if max(*_shape(pair['input']), *_shape(pair['output'])) > 30:
+            return None
+
+    def crop(a: np.ndarray) -> Optional[np.ndarray]:
+        rows, cols = np.where(a != 0)
+        if rows.size == 0:
+            return None
+        return a[int(rows.min()):int(rows.max()) + 1, int(cols.min()):int(cols.max()) + 1]
+
+    for axis in ('horizontal', 'vertical'):
+        def fn(a: np.ndarray, axis=axis) -> np.ndarray:
+            c = crop(a)
+            if c is None:
+                return a[:0, :0]
+            return c[::-1, :] if axis == 'horizontal' else c[:, ::-1]
+
+        if not _matches(task, fn):
+            continue
+        reason = f'dynamic crop to nonzero bbox then {axis} overwrite symmetry'
+        return _result(
+            task,
+            'component_crop_symmetry_nonzero',
+            {'kind': 'component_crop_nonzero_symmetry', 'h': 30, 'w': 30, 'axis': axis, 'reason': reason},
+            fn,
+            reason,
+        )
+    return None
+
+
+def find_component_crop_largest_color(task: Task) -> Optional[RuleResult]:
+    pairs = list(iter_pairs(task))
+    if not pairs:
+        return None
+    for pair in pairs:
+        if max(*_shape(pair['input']), *_shape(pair['output'])) > 30:
+            return None
+
+    def fn(a: np.ndarray) -> np.ndarray:
+        counts = [(int(np.sum(a == color)), color) for color in range(1, 10)]
+        best_count, best_color = max(counts)
+        if best_count <= 0:
+            return a[:0, :0]
+        mask = a == best_color
+        rows, cols = np.where(mask)
+        r0, r1 = int(rows.min()), int(rows.max()) + 1
+        c0, c1 = int(cols.min()), int(cols.max()) + 1
+        out = np.zeros((r1 - r0, c1 - c0), dtype=a.dtype)
+        out[mask[r0:r1, c0:c1]] = best_color
+        return out
+
+    if not _matches(task, fn):
+        return None
+    reason = 'crop bbox of most frequent nonzero color, clearing other colors'
+    return _result(
+        task,
+        'component_crop_largest_color',
+        {'kind': 'component_crop_largest_color', 'h': 30, 'w': 30, 'reason': reason},
+        fn,
+        reason,
+    )
+
+
 def _overlay_params(h: int, w: int, set_grid: np.ndarray, set_mask: np.ndarray, reason: str) -> Dict:
     return {
         'kind': 'overlay',

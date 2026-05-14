@@ -3,12 +3,19 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import time
+import datetime
+import os
+import tempfile
+import signal
 from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Any
 
 import numpy as np
+from tqdm import tqdm
 
 from arc_lab.auto_search import (
     GENERATOR_FUNCS,
@@ -33,10 +40,37 @@ from arc_lab.rules.base import RuleResult
 
 FIELDNAMES = [
     'task_id', 'solved', 'pipeline', 'params', 'depth', 'estimated_cost',
-    'likely_onnx_exportable', 'family', 'reason',
+    'likely_onnx_exportable', 'family', 'reason', 'score',
 ]
-SAFE_EXPORT_KINDS = {'conv1x1_recolor', 'spatial'}
+SAFE_EXPORT_KINDS = {'conv1x1_recolor', 'spatial', 'flood_fill_regions'}
 DEFAULT_EXACT_GENERATOR_BUDGET = 1200
+HIGH_YIELD_FAMILIES = {
+    'crop_pad': 0,
+    'symmetry': 1,
+    'component_crop': 2,
+    'fill_holes': 3,
+    'gravity': 4,
+    'bbox': 5,
+    'line': 6,
+    'existing_rule': 7,
+}
+LOW_YIELD_FAST_FAMILIES = {'count_pattern', 'paste_object', 'translate_object', 'copy_paste', 'object_sorting'}
+PROMISING_FAMILIES = {
+    'crop_pad | symmetry',
+    'component_crop',
+    'fill_holes',
+    'gravity',
+    'bbox',
+    'line',
+}
+
+
+class TaskTimeout(Exception):
+    pass
+
+
+def _raise_timeout(signum, frame) -> None:
+    raise TaskTimeout('task timeout exceeded')
 
 
 @dataclass(frozen=True)
@@ -58,6 +92,37 @@ class State:
 
 def _grid_key(grids: Iterable[np.ndarray]) -> tuple:
     return tuple((tuple(g.shape), tuple(g.astype(int).ravel().tolist())) for g in grids)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        Path(tmp_name).replace(path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True, default=str))
+
+
+def _write_results_csv(path: Path, results: dict[str, dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+            writer.writeheader()
+            for tid in sorted(results.keys()):
+                writer.writerow(results[tid])
+        Path(tmp_name).replace(path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _shape_score(a: np.ndarray, b: np.ndarray) -> int:
@@ -105,7 +170,7 @@ def _primitive_from_rule(rule: RuleResult, family: str = 'rule') -> Primitive:
         params=rule.params,
         fn=lambda a, rule=rule: np.asarray(rule.predict(a.astype(int).tolist()), dtype=int),
         reason=rule.reason,
-        exportable=rule.export_kind in SAFE_EXPORT_KINDS,
+        exportable=rule.export_kind in SAFE_EXPORT_KINDS or rule.name == 'fill_holes',
         family=family,
     )
 
@@ -500,7 +565,12 @@ def _count_pattern_primitives(inputs: tuple[np.ndarray, ...], targets: tuple[np.
     return prims
 
 
-def _auto_rule_primitives(inputs: tuple[np.ndarray, ...], targets: tuple[np.ndarray, ...], generator_budget: int) -> list[Primitive]:
+def _auto_rule_primitives(
+    inputs: tuple[np.ndarray, ...],
+    targets: tuple[np.ndarray, ...],
+    generator_budget: int,
+    fast_mode: bool = False,
+) -> list[Primitive]:
     task = _synthetic_task(inputs, targets)
     prims: list[Primitive] = []
     for finder in FINDERS:
@@ -526,6 +596,8 @@ def _auto_rule_primitives(inputs: tuple[np.ndarray, ...], targets: tuple[np.ndar
         ('object_sorting', _gen_object_sorting),
     )
     for family, gen in generators:
+        if fast_mode and family in LOW_YIELD_FAST_FAMILIES:
+            continue
         attempts = 0
         try:
             for candidate in gen(task):
@@ -544,6 +616,7 @@ def _candidate_primitives(
     targets: tuple[np.ndarray, ...],
     generator_budget: int,
     include_expensive: bool,
+    fast_mode: bool = False,
 ) -> list[Primitive]:
     prims = []
     prims.extend(_spatial_primitives(inputs, targets))
@@ -553,10 +626,12 @@ def _candidate_primitives(
     target_colors = sorted({int(v) for b in targets for v in np.unique(b) if int(v) != 0})
     prims.extend(_line_primitives_for_colors(input_colors, target_colors or input_colors))
     prims.extend(_gravity_primitives())
-    prims.extend(_count_pattern_primitives(inputs, targets))
+    if not fast_mode:
+        prims.extend(_count_pattern_primitives(inputs, targets))
     if include_expensive:
-        prims.extend(_object_primitives(inputs, targets))
-        prims.extend(_auto_rule_primitives(inputs, targets, generator_budget))
+        if not fast_mode:
+            prims.extend(_object_primitives(inputs, targets))
+        prims.extend(_auto_rule_primitives(inputs, targets, generator_budget, fast_mode=fast_mode))
     recolor = _fit_global_recolor(inputs, targets)
     if recolor:
         prims.append(recolor)
@@ -564,10 +639,13 @@ def _candidate_primitives(
     seen = set()
     unique = []
     for prim in prims:
+        if fast_mode and prim.family in LOW_YIELD_FAST_FAMILIES:
+            continue
         key = (prim.name, json.dumps(prim.params, sort_keys=True, default=str))
         if key not in seen:
             seen.add(key)
             unique.append(prim)
+    unique.sort(key=_primitive_priority)
     return unique
 
 
@@ -577,38 +655,55 @@ def search_task(
     beam_size: int,
     generator_budget: int,
     expensive_depth: int,
-) -> tuple[tuple[Primitive, ...] | None, int, str, Counter]:
+    fast_mode: bool = False,
+    live_stats: dict | None = None,
+) -> tuple[tuple[Primitive, ...] | None, int, str, Counter, int, int]:
     train = list(iter_pairs(task, ('train',)))
     if not train:
-        return None, 0, 'no train pairs', Counter()
+        return None, 0, 'no train pairs', Counter(), 0, 0
     inputs = tuple(np.asarray(pair['input'], dtype=int) for pair in train)
     targets = tuple(np.asarray(pair['output'], dtype=int) for pair in train)
     direct_counts = Counter()
-    for prim in _auto_rule_primitives(inputs, targets, generator_budget):
+    candidates_tested = 0
+
+    # Initial Rule Checks
+    auto_rules = _auto_rule_primitives(inputs, targets, generator_budget, fast_mode=fast_mode)
+    candidates_tested += len(auto_rules)
+    if live_stats is not None:
+        live_stats['candidates_tested'] += len(auto_rules)
+    for prim in auto_rules:
         direct_counts[prim.name] += 1
         try:
             grids = tuple(prim.fn(g) for g in inputs)
         except Exception:
             continue
         if all(np.array_equal(g, t) for g, t in zip(grids, targets)) and _validate_pipeline(task, (prim,)):
-            return (prim,), 1, 'validated train+test+arc-gen in Python via direct primitive', direct_counts
-    for prim in (
+            return (prim,), 1, 'validated train+test+arc-gen in Python via direct primitive', direct_counts, 0, candidates_tested
+    
+    basic_prims = (
         _spatial_primitives(inputs, targets)
         + _symmetry_primitives()
         + _same_size_primitives(inputs, targets)
         + _gravity_primitives()
-        + _count_pattern_primitives(inputs, targets)
-    ):
+    )
+    if not fast_mode:
+        basic_prims += _count_pattern_primitives(inputs, targets)
+    basic_prims.sort(key=_primitive_priority)
+    candidates_tested += len(basic_prims)
+    if live_stats is not None:
+        live_stats['candidates_tested'] += len(basic_prims)
+    for prim in basic_prims:
         direct_counts[prim.name] += 1
         try:
             grids = tuple(prim.fn(g) for g in inputs)
         except Exception:
             continue
         if all(np.array_equal(g, t) for g, t in zip(grids, targets)) and _validate_pipeline(task, (prim,)):
-            return (prim,), 1, 'validated train+test+arc-gen in Python via direct primitive', direct_counts
+            return (prim,), 1, 'validated train+test+arc-gen in Python via direct primitive', direct_counts, 0, candidates_tested
+    
     start = State(inputs, tuple(), _score(inputs, targets))
     beam = [start]
-    cache = {_grid_key(inputs): 0}
+    seen_states = {_grid_key(inputs)}
     chain_counts = direct_counts
     best = start.score
 
@@ -616,7 +711,11 @@ def search_task(
         next_states: list[State] = []
         include_expensive = depth <= expensive_depth
         for state in beam:
-            for prim in _candidate_primitives(state.grids, targets, generator_budget, include_expensive):
+            prims = _candidate_primitives(state.grids, targets, generator_budget, include_expensive, fast_mode=fast_mode)
+            candidates_tested += len(prims)
+            if live_stats is not None:
+                live_stats['candidates_tested'] += len(prims)
+            for prim in prims:
                 try:
                     grids = tuple(prim.fn(g) for g in state.grids)
                 except Exception:
@@ -626,20 +725,20 @@ def search_task(
                 score = _score(grids, targets)
                 pipeline = state.pipeline + (prim,)
                 key = _grid_key(grids)
-                if cache.get(key, 10**9) <= score:
+                if key in seen_states:
                     continue
-                cache[key] = score
+                seen_states.add(key)
                 chain = ' | '.join(p.name for p in pipeline)
                 chain_counts[chain] += 1
                 best = min(best, score)
                 if score == 0 and _validate_pipeline(task, pipeline):
-                    return pipeline, depth, 'validated train+test+arc-gen in Python', chain_counts
+                    return pipeline, depth, 'validated train+test+arc-gen in Python', chain_counts, 0, candidates_tested
                 next_states.append(State(grids, pipeline, score))
-        next_states.sort(key=lambda s: (s.score, len(s.pipeline), _pipeline_text(s.pipeline)))
+        next_states.sort(key=lambda s: (s.score, _pipeline_priority(s.pipeline), len(s.pipeline), _pipeline_text(s.pipeline)))
         beam = next_states[:beam_size]
         if not beam:
             break
-    return None, 0, f'no validated pipeline; best_train_score={best}', chain_counts
+    return None, 0, f'no validated pipeline; best_train_score={best}', chain_counts, best, candidates_tested
 
 
 def _pipeline_text(pipeline: tuple[Primitive, ...]) -> str:
@@ -658,61 +757,106 @@ def _estimated_cost(pipeline: tuple[Primitive, ...]) -> int:
     return sum(1 + len(p.params) for p in pipeline)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('data_dir')
-    ap.add_argument('--report', default='submissions/report.csv')
-    ap.add_argument('--out', default='submissions/python_solved_pipelines.csv')
-    ap.add_argument('--max-depth', type=int, default=4)
-    ap.add_argument('--beam-size', type=int, default=40)
-    ap.add_argument('--task-limit', type=int, default=0)
-    ap.add_argument('--skip-solved', action='store_true')
-    ap.add_argument('--exact-generator-budget', type=int, default=DEFAULT_EXACT_GENERATOR_BUDGET)
-    ap.add_argument('--expensive-depth', type=int, default=1)
-    ap.add_argument('--progress-every', type=int, default=25)
-    args = ap.parse_args()
+def _primitive_priority(prim: Primitive) -> tuple[int, str, str]:
+    return (HIGH_YIELD_FAMILIES.get(prim.family, 50), prim.name, json.dumps(prim.params, sort_keys=True, default=str))
 
-    solved_report = _read_report_solved(Path(args.report)) if args.skip_solved else set()
-    rows = []
-    python_solves = []
-    likely_exportable = []
-    recurring = Counter()
-    family_counts = Counter()
-    paths = [p for p in list_task_files(args.data_dir) if p.stem not in solved_report]
-    if args.task_limit:
-        paths = paths[:args.task_limit]
 
-    for idx, path in enumerate(paths, start=1):
+def _pipeline_priority(pipeline: tuple[Primitive, ...]) -> int:
+    if not pipeline:
+        return 0
+    return sum(HIGH_YIELD_FAMILIES.get(p.family, 50) for p in pipeline)
+
+
+def _is_promising_row(row: dict) -> bool:
+    family = row.get('family') or ''
+    reason = row.get('reason') or ''
+    if any(family.startswith(prefix) or prefix in family for prefix in PROMISING_FAMILIES):
+        return True
+    return any(prefix in reason for prefix in ('best_train_score=0', 'best_train_score=1', 'best_train_score=2'))
+
+
+def _pipeline_exportable(pipeline: tuple[Primitive, ...]) -> bool:
+    return all(p.exportable for p in pipeline)
+
+
+def _row_from_search(path: Path, pipeline: tuple[Primitive, ...] | None, depth: int, reason: str, best_score: int) -> dict:
+    row = {
+        'task_id': path.stem,
+        'solved': 'no',
+        'pipeline': '',
+        'params': '',
+        'depth': '',
+        'estimated_cost': '',
+        'likely_onnx_exportable': 'no',
+        'family': '',
+        'reason': reason,
+        'score': best_score,
+    }
+    if pipeline:
+        row.update({
+            'solved': 'yes',
+            'pipeline': _pipeline_text(pipeline),
+            'params': _pipeline_params(pipeline),
+            'depth': depth,
+            'estimated_cost': _estimated_cost(pipeline),
+            'likely_onnx_exportable': 'yes' if _pipeline_exportable(pipeline) else 'no',
+            'family': _pipeline_family(pipeline),
+            'score': 0,
+        })
+    return row
+
+
+def _search_one_task(payload: dict) -> dict:
+    path = Path(payload['path'])
+    started = time.time()
+    timeout_seconds = int(payload.get('task_timeout_seconds') or 0)
+    old_handler = None
+    try:
+        if timeout_seconds > 0:
+            old_handler = signal.signal(signal.SIGALRM, _raise_timeout)
+            signal.alarm(timeout_seconds)
         task = load_task(path)
-        pipeline, depth, reason, chain_counts = search_task(
+        requested_depth = int(payload['max_depth'])
+        first_depth = requested_depth
+        if requested_depth > 4 and not bool(payload.get('promising', False)):
+            first_depth = 4
+        pipeline, depth, reason, chain_counts, best_score, candidates = search_task(
             task,
-            args.max_depth,
-            args.beam_size,
-            args.exact_generator_budget,
-            args.expensive_depth,
+            first_depth,
+            int(payload['beam_size']),
+            int(payload['generator_budget']),
+            int(payload['expensive_depth']),
+            fast_mode=bool(payload.get('fast_mode', False)),
+            live_stats=None,
         )
-        recurring.update(chain_counts)
-        if pipeline:
-            pipeline_name = _pipeline_text(pipeline)
-            family = _pipeline_family(pipeline)
-            exportable = all(p.exportable for p in pipeline)
-            python_solves.append(path.stem)
-            family_counts[family] += 1
-            if exportable:
-                likely_exportable.append(path.stem)
-            rows.append({
-                'task_id': path.stem,
-                'solved': 'yes',
-                'pipeline': pipeline_name,
-                'params': _pipeline_params(pipeline),
-                'depth': depth,
-                'estimated_cost': _estimated_cost(pipeline),
-                'likely_onnx_exportable': 'yes' if exportable else 'no',
-                'family': family,
-                'reason': reason,
-            })
-        else:
-            rows.append({
+        row = _row_from_search(path, pipeline, depth, reason, best_score)
+        if not pipeline and requested_depth > first_depth and _is_promising_row(row):
+            pipeline2, depth2, reason2, chain_counts2, best_score2, candidates2 = search_task(
+                task,
+                requested_depth,
+                int(payload['beam_size']),
+                int(payload['generator_budget']),
+                int(payload['expensive_depth']),
+                fast_mode=bool(payload.get('fast_mode', False)),
+                live_stats=None,
+            )
+            chain_counts.update(chain_counts2)
+            candidates += candidates2
+            if pipeline2 or best_score2 <= best_score:
+                pipeline, depth, reason, best_score = pipeline2, depth2, reason2, best_score2
+                row = _row_from_search(path, pipeline, depth, reason, best_score)
+        return {
+            'task_id': path.stem,
+            'row': row,
+            'chain_counts': dict(chain_counts),
+            'candidates_tested': candidates,
+            'elapsed_seconds': time.time() - started,
+            'error': '',
+        }
+    except BaseException as exc:
+        return {
+            'task_id': path.stem,
+            'row': {
                 'task_id': path.stem,
                 'solved': 'no',
                 'pipeline': '',
@@ -721,32 +865,286 @@ def main() -> None:
                 'estimated_cost': '',
                 'likely_onnx_exportable': 'no',
                 'family': '',
-                'reason': reason,
+                'reason': f'worker_error:{type(exc).__name__}:{exc}',
+                'score': '',
+            },
+            'chain_counts': {},
+            'candidates_tested': 0,
+            'elapsed_seconds': time.time() - started,
+            'error': f'{type(exc).__name__}: {exc}',
+        }
+    finally:
+        if timeout_seconds > 0:
+            signal.alarm(0)
+            if old_handler is not None:
+                signal.signal(signal.SIGALRM, old_handler)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('data_dir')
+    ap.add_argument('--report', default='submissions/report.csv')
+    ap.add_argument('--out', default='submissions/python_solved_pipelines.csv')
+    ap.add_argument('--max-depth', type=int, default=4)
+    ap.add_argument('--beam-size', type=int, default=40)
+    ap.add_argument('--workers', type=int, default=4)
+    ap.add_argument('--fast-mode', action='store_true')
+    ap.add_argument('--task-timeout-seconds', type=int, default=0)
+    ap.add_argument('--task-limit', type=int, default=0)
+    ap.add_argument('--skip-solved', action='store_true')
+    ap.add_argument('--exact-generator-budget', type=int, default=DEFAULT_EXACT_GENERATOR_BUDGET)
+    ap.add_argument('--expensive-depth', type=int, default=1)
+    ap.add_argument('--progress-every', type=int, default=25)
+    ap.add_argument('--time-limit-minutes', type=int, default=0)
+    ap.add_argument('--resume', action='store_true')
+    ap.add_argument('--checkpoint', default='submissions/search_checkpoint.json')
+    ap.add_argument('--live-status', default='submissions/live_status.json')
+    ap.add_argument('--summary', default='submissions/morning_summary.md')
+    args = ap.parse_args()
+
+    if args.fast_mode:
+        args.beam_size = 80
+        args.expensive_depth = min(args.expensive_depth, 1)
+
+    start_time = time.time()
+    time_limit_sec = args.time_limit_minutes * 60 if args.time_limit_minutes > 0 else float('inf')
+    
+    checkpoint_path = Path(args.checkpoint)
+    live_status_path = Path(args.live_status)
+    summary_path = Path(args.summary)
+    out_path = Path(args.out)
+    
+    results: dict[str, dict] = {}
+    completed: set[str] = set()
+    python_solves = []
+    likely_exportable = []
+    recurring = Counter()
+    family_counts = Counter()
+    leaderboard = [] # (score, task_id)
+    total_candidates = 0
+    total_worker_seconds = 0.0
+    errors: list[str] = []
+    
+    if args.resume and checkpoint_path.exists():
+        print(f'Resuming from checkpoint: {checkpoint_path}')
+        with checkpoint_path.open() as f:
+            cp = json.load(f)
+            results = cp.get('results', {})
+            completed = set(cp.get('completed', results.keys()))
+            python_solves = cp.get('solves', [])
+            likely_exportable = cp.get('exportable', [])
+            recurring = Counter(cp.get('recurring', {}))
+            family_counts = Counter(cp.get('families', {}))
+            leaderboard = cp.get('leaderboard', [])
+            total_candidates = int(cp.get('candidates_tested', 0))
+            total_worker_seconds = float(cp.get('worker_seconds', 0.0))
+            errors = list(cp.get('errors', []))[-20:]
+
+    solved_report = _read_report_solved(Path(args.report)) if args.skip_solved else set()
+    all_paths = [p for p in list_task_files(args.data_dir)]
+    paths_to_process = [p for p in all_paths if p.stem not in solved_report and p.stem not in completed]
+    if args.task_limit:
+        paths_to_process = paths_to_process[:args.task_limit]
+
+    total_tasks = len(paths_to_process)
+    pbar = tqdm(total=total_tasks, desc="Searching ARC Tasks")
+    
+    live_stats = {
+        'start_time': start_time,
+        'tasks_processed': len(completed),
+        'total_tasks': total_tasks,
+        'solves': len(python_solves),
+        'candidates_tested': total_candidates,
+        'current_task': '',
+        'eta': '',
+        'workers': args.workers,
+        'fast_mode': args.fast_mode,
+        'errors': errors[-10:],
+    }
+
+    try:
+        payloads = []
+        prior_rows = {}
+        if Path(args.out).exists():
+            try:
+                with Path(args.out).open() as f:
+                    prior_rows = {r['task_id']: r for r in csv.DictReader(f)}
+            except Exception:
+                prior_rows = {}
+        for path in paths_to_process:
+            prior = prior_rows.get(path.stem, {})
+            promising = bool(prior and _is_promising_row(prior))
+            payloads.append({
+                'path': str(path),
+                'max_depth': args.max_depth,
+                'beam_size': args.beam_size,
+                'generator_budget': args.exact_generator_budget,
+                'expensive_depth': args.expensive_depth,
+                'fast_mode': args.fast_mode,
+                'promising': promising,
+                'task_timeout_seconds': args.task_timeout_seconds,
             })
-        if args.progress_every and idx % args.progress_every == 0:
-            print(f'progress: {idx}/{len(paths)} tasks; python_solves={len(python_solves)}', flush=True)
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open('w', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
-        writer.writeheader()
-        writer.writerows(rows)
+        workers = max(1, int(args.workers))
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_search_one_task, payload): payload for payload in payloads}
+            for done_count, fut in enumerate(as_completed(futures), start=1):
+                if time.time() - start_time > time_limit_sec:
+                    print("\nTime limit reached. Cancelling queued work.")
+                    for pending in futures:
+                        if not pending.done():
+                            pending.cancel()
+                    break
+                try:
+                    result = fut.result()
+                except BaseException as exc:
+                    path = Path(futures[fut]['path'])
+                    result = {
+                        'task_id': path.stem,
+                        'row': {
+                            'task_id': path.stem,
+                            'solved': 'no',
+                            'pipeline': '',
+                            'params': '',
+                            'depth': '',
+                            'estimated_cost': '',
+                            'likely_onnx_exportable': 'no',
+                            'family': '',
+                            'reason': f'future_error:{type(exc).__name__}:{exc}',
+                            'score': '',
+                        },
+                        'chain_counts': {},
+                        'candidates_tested': 0,
+                        'elapsed_seconds': 0.0,
+                        'error': f'{path.stem}: {type(exc).__name__}: {exc}',
+                    }
 
-    print(f'results: {out}')
-    print(f'Python-level solves count: {len(python_solves)}')
-    print('task ids:', ', '.join(python_solves) or 'none')
-    print(f'likely ONNX-exportable count: {len(likely_exportable)}')
-    print('likely ONNX-exportable task ids:', ', '.join(likely_exportable) or 'none')
-    print('top pipeline patterns:')
-    for chain, count in recurring.most_common(20):
-        print(f'  {count}: {chain}')
-    print('solved pipeline families:')
-    for family, count in family_counts.most_common(20):
-        print(f'  {count}: {family}')
-    print('recommended exporter families:')
-    for family, count in family_counts.most_common(8):
-        print(f'  {family}: {count}')
+                row = result['row']
+                tid = result['task_id']
+                results[tid] = row
+                completed.add(tid)
+                recurring.update(result.get('chain_counts', {}))
+                total_candidates += int(result.get('candidates_tested', 0))
+                total_worker_seconds += float(result.get('elapsed_seconds', 0.0))
+                if result.get('error'):
+                    errors.append(f'{tid}: {result["error"]}')
+                    errors = errors[-20:]
+
+                if row.get('solved') == 'yes':
+                    if tid not in python_solves:
+                        python_solves.append(tid)
+                    family_counts[row.get('family', '')] += 1
+                    if row.get('likely_onnx_exportable') == 'yes' and tid not in likely_exportable:
+                        likely_exportable.append(tid)
+                else:
+                    try:
+                        score = int(row.get('score') or 10**9)
+                    except ValueError:
+                        score = 10**9
+                    leaderboard.append((score, tid))
+                    leaderboard.sort()
+                    leaderboard = leaderboard[:20]
+
+                elapsed = time.time() - start_time
+                processed_now = len(completed)
+                candidates_per_sec = total_candidates / max(1, elapsed)
+                tasks_per_min = done_count / max(1, elapsed) * 60
+                solves_per_hour = len(python_solves) / max(1, elapsed) * 3600
+                avg_task_time = elapsed / max(1, done_count)
+                eta_sec = avg_task_time * max(0, total_tasks - done_count)
+                live_stats.update({
+                    'tasks_processed': processed_now,
+                    'current_task': tid,
+                    'solves': len(python_solves),
+                    'candidates_tested': total_candidates,
+                    'eta': str(datetime.timedelta(seconds=int(eta_sec))),
+                    'candidates_per_sec': f'{candidates_per_sec:.1f}',
+                    'tasks_per_min': f'{tasks_per_min:.2f}',
+                    'solves_per_hour': f'{solves_per_hour:.2f}',
+                    'errors': errors[-10:],
+                })
+                _atomic_write_json(live_status_path, live_stats)
+                _write_results_csv(out_path, results)
+
+                if done_count % 10 == 0 or done_count == total_tasks:
+                    cp_data = {
+                        'results': results,
+                        'completed': sorted(completed),
+                        'solves': python_solves,
+                        'exportable': likely_exportable,
+                        'recurring': dict(recurring),
+                        'families': dict(family_counts),
+                        'leaderboard': leaderboard,
+                        'candidates_tested': total_candidates,
+                        'worker_seconds': total_worker_seconds,
+                        'errors': errors[-20:],
+                    }
+                    _atomic_write_json(checkpoint_path, cp_data)
+
+                pbar.update(1)
+                pbar.set_postfix(solves=len(python_solves), c_sec=f'{candidates_per_sec:.1f}', t_min=f'{tasks_per_min:.1f}')
+
+    except KeyboardInterrupt:
+        print("\nSearch interrupted by user.")
+    finally:
+        pbar.close()
+        
+        # Write Final CSV
+        _write_results_csv(out_path, results)
+        cp_data = {
+            'results': results,
+            'completed': sorted(completed),
+            'solves': python_solves,
+            'exportable': likely_exportable,
+            'recurring': dict(recurring),
+            'families': dict(family_counts),
+            'leaderboard': leaderboard,
+            'candidates_tested': total_candidates,
+            'worker_seconds': total_worker_seconds,
+            'errors': errors[-20:],
+        }
+        _atomic_write_json(checkpoint_path, cp_data)
+        
+        # Write Summary MD
+        with summary_path.open('w') as f:
+            f.write(f'# ARC Search Summary - {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}\n\n')
+            f.write(f'- **Total Tasks**: {len(all_paths)}\n')
+            f.write(f'- **Processed**: {len(results)}\n')
+            f.write(f'- **Python Solves**: {len(python_solves)}\n')
+            f.write(f'- **Likely Exportable**: {len(likely_exportable)}\n')
+            f.write(f'- **Candidates Tested**: {total_candidates}\n')
+            elapsed = time.time() - start_time
+            f.write(f'- **Total Duration**: {str(datetime.timedelta(seconds=int(elapsed)))}\n')
+            f.write(f'- **Tasks/min**: {len(completed) / max(1, elapsed) * 60:.2f}\n')
+            f.write(f'- **Candidates/sec**: {total_candidates / max(1, elapsed):.1f}\n')
+            f.write(f'- **Solves/hour**: {len(python_solves) / max(1, elapsed) * 3600:.2f}\n')
+            if total_worker_seconds:
+                f.write(f'- **Parallel Speedup Estimate**: {total_worker_seconds / max(1, elapsed):.2f}x\n')
+            f.write('\n')
+            
+            f.write('## Top Near-Matches (Leaderboard)\n\n')
+            f.write('| Task ID | Best Score |\n| :--- | :--- |\n')
+            for score, tid in leaderboard:
+                f.write(f'| {tid} | {score} |\n')
+            f.write('\n')
+            
+            f.write('## Top Pipeline Patterns\n\n')
+            for chain, count in recurring.most_common(15):
+                f.write(f'- **{count}**: `{chain}`\n')
+            f.write('\n')
+            
+            f.write('## Solved Families\n\n')
+            for family, count in family_counts.most_common(10):
+                f.write(f'- **{count}**: `{family}`\n')
+
+        print(f'\nSearch finished. Results in {out_path}')
+        print(f'Summary in {summary_path}')
+        elapsed = time.time() - start_time
+        print(f'Tasks/min: {len(completed) / max(1, elapsed) * 60:.2f}')
+        print(f'Candidates/sec: {total_candidates / max(1, elapsed):.1f}')
+        print(f'Solves/hour: {len(python_solves) / max(1, elapsed) * 3600:.2f}')
+        if total_worker_seconds:
+            print(f'Parallel speedup estimate: {total_worker_seconds / max(1, elapsed):.2f}x')
 
 
 if __name__ == '__main__':

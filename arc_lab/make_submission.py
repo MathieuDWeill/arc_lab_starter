@@ -15,7 +15,7 @@ MAX_BYTES = 1_440_000
 def _export(found, out_path: Path) -> None:
     if found.export_kind == 'conv1x1_recolor':
         export_conv1x1_recolor(found.params['color_map'], out_path)
-    elif found.export_kind == 'spatial':
+    elif found.export_kind in {'spatial', 'flood_fill_regions'}:
         export_spatial_transform(found.params, out_path)
     else:
         raise ValueError(f'No ONNX exporter for {found.export_kind}')
