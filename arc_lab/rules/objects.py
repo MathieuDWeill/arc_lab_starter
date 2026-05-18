@@ -274,6 +274,41 @@ def find_gravity_compact_static(task: Task) -> Optional[RuleResult]:
     return None
 
 
+def find_gravity_compact_variable(task: Task) -> Optional[RuleResult]:
+    shapes = _same_pair_shapes(task)
+    if not shapes:
+        return None
+    # Ensure all shapes are squares to simplify logic (like symmetry_square_variable)
+    if not all(h == w for h, w in shapes):
+        return None
+
+    def compact_line(values, positive: bool):
+        moving = [v for v in values if int(v) != 0]
+        zeros = [0] * (len(values) - len(moving))
+        return zeros + moving if positive else moving + zeros
+
+    for direction in ('up', 'down'):
+        def fn(a: np.ndarray, direction=direction) -> np.ndarray:
+            out = a.copy()
+            positive = direction == 'down'
+            for c in range(a.shape[1]):
+                out[:, c] = compact_line(list(a[:, c]), positive)
+            return out
+
+        if _matches(task, fn):
+            min_n = min(h for h, w in shapes)
+            max_n = max(h for h, w in shapes)
+            reason = f'compact all nonzero cells {direction} within variable {min_n}-{max_n} square grid'
+            return _result(
+                task,
+                'gravity_compact_variable',
+                {'kind': 'gravity_compact_variable', 'min_n': min_n, 'max_n': max_n, 'direction': direction, 'reason': reason},
+                fn,
+                reason,
+            )
+    return None
+
+
 def _symmetry_copy_array(a: np.ndarray, axis: str, bg: int, mode: str) -> np.ndarray:
     if axis == 'horizontal':
         reflected = a[::-1, :]

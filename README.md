@@ -58,11 +58,63 @@ Lancer le dashboard local :
 streamlit run app.py
 ```
 
+## Bundle improvement mode
+
+Importer un bundle Kaggle existant en fichiers `taskXXX.onnx` normalisés :
+
+```bash
+python -m arc_lab.bundle_import "/chemin/vers/archive.zip" \
+  --out-dir submissions/imported_bundle \
+  --report submissions/imported_bundle/import_report.csv
+```
+
+Importer plusieurs bundles publics et écrire `bundle_catalog.json` :
+
+```bash
+python -m arc_lab.bundle_import "/chemin/vers/archive-a.zip" "/chemin/vers/archive-b.zip" \
+  --out-dir submissions/imported_public \
+  --catalog bundle_catalog.json
+```
+
+Comparer un bundle de base et les ONNX générés localement, puis garder le meilleur modèle validé par tâche :
+
+```bash
+python -m arc_lab.bundle_blend "/chemin/vers/archive.zip" submissions \
+  --data-dir data \
+  --out submissions/blended_submission.zip \
+  --report submissions/blend_report.csv
+```
+
+Construire un blend multi-bundle complet, fusionner les graphes sûrs, puis intégrer nos ONNX locaux seulement s'ils sont meilleurs :
+
+```bash
+python -m arc_lab.bundle_blend_many \
+  --bases "/chemin/vers/archive-a.zip" "/chemin/vers/archive-b.zip" \
+  --ours submissions \
+  --data-dir data \
+  --out submissions/best_blend.zip
+```
+
+Essayer des fusions ONNX sûres, valider chaque réécriture, et conserver seulement les gains :
+
+```bash
+python -m arc_lab.onnx_fusions submissions/blended_submission.zip \
+  --data-dir data \
+  --out-dir submissions/fused_blend \
+  --out-zip submissions/fused_submission.zip \
+  --report submissions/fusion_report.csv
+```
+
 Soumettre avec Kaggle CLI :
 
 ```bash
 kaggle competitions submit -c neurogolf-2026 -f submissions/submission.zip -m "arc_lab starter"
 ```
+
+Best known local artifact:
+
+- `submissions/best_5743_35_submission.zip` is the protected accepted candidate for public score `5743.35` (`deep safe ONNX reductions cast reduce cleanup`).
+- Do not overwrite that file with experiments. Put experimental candidates under `submissions/experiments/` and copy one to `submission.zip` only when intentionally submitting.
 
 ## Ce que ce starter sait déjà faire
 

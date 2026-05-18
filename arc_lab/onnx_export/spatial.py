@@ -189,6 +189,55 @@ def _sum_nodes(nodes: list[Any], names: list[str], dst: str) -> None:
         nodes.append(helper.make_node('Identity', [cur], [dst]))
 
 
+def _gravity_compact_subgraph_prefixed(nodes: list[Any], inits: list[Any], src: str, h: int, w: int, direction: str, prefix: str, color: int | None = None) -> str:
+    """Gravity compact on a specific source tensor with unique prefix for all names."""
+    p = prefix
+    n, i = _slice_node(src, f'{p}x', [0, 0, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
+    nodes.append(n); inits.extend(i)
+    if color is None:
+        n, i = _slice_node(f'{p}x', f'{p}nzch', [0, 1, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
+        nodes.append(n); inits.extend(i)
+        inits.append(_init(f'{p}axc', [1]))
+        nodes.append(helper.make_node('ReduceSum', [f'{p}nzch', f'{p}axc'], [f'{p}as'], keepdims=1))
+        _greater_zero(nodes, inits, f'{p}as', f'{p}a', 0.0)
+    else:
+        n, i = _slice_node(src, f'{p}ac_raw', [0, color, 0, 0], [1, color + 1, 30, 30], [0, 1, 2, 3])
+        nodes.append(n); inits.extend(i)
+        _greater_zero(nodes, inits, f'{p}ac_raw', f'{p}a', 0.0)
+    nodes.append(helper.make_node('Transpose', [f'{p}a'], [f'{p}atr'], perm=[0, 1, 3, 2]))
+    mat = np.triu(np.ones((h, h), dtype=np.float32)) if direction == 'up' else np.tril(np.ones((h, h), dtype=np.float32))
+    inits.append(numpy_helper.from_array(mat, name=f'{p}mat'))
+    nodes.append(helper.make_node('MatMul', [f'{p}atr', f'{p}mat'], [f'{p}pt']))
+    nodes.append(helper.make_node('Transpose', [f'{p}pt'], [f'{p}p'], perm=[0, 1, 3, 2]))
+    inits.append(_init(f'{p}axr', [2]))
+    row_terms = []
+    for dest in range(h):
+        rank = dest + 1 if direction == 'up' else h - dest
+        _greater_zero(nodes, inits, f'{p}p', f'{p}g{dest}', rank - 0.5)
+        _less_than(nodes, inits, f'{p}p', f'{p}l{dest}', rank + 0.5)
+        nodes.append(helper.make_node('Mul', [f'{p}g{dest}', f'{p}l{dest}'], [f'{p}e{dest}']))
+        nodes.append(helper.make_node('Mul', [f'{p}e{dest}', f'{p}a'], [f'{p}ma{dest}']))
+        nodes.append(helper.make_node('Mul', [f'{p}x', f'{p}ma{dest}'], [f'{p}m{dest}']))
+        nodes.append(helper.make_node('ReduceSum', [f'{p}m{dest}', f'{p}axr'], [f'{p}r{dest}'], keepdims=1))
+        pads = [0, 0, dest, 0, 0, 0, 30 - dest - 1, 30 - w]
+        inits.append(_init(f'{p}pad{dest}', pads))
+        inits.append(numpy_helper.from_array(np.asarray(0.0, dtype=np.float32), name=f'{p}pv{dest}'))
+        nodes.append(helper.make_node('Pad', [f'{p}r{dest}', f'{p}pad{dest}', f'{p}pv{dest}'], [f'{p}row{dest}'], mode='constant'))
+        row_terms.append(f'{p}row{dest}')
+    _sum_nodes(nodes, row_terms, f'{p}y')
+    inits.append(_init(f'{p}axc2', [1]))
+    nodes.append(helper.make_node('ReduceSum', [f'{p}y', f'{p}axc2'], [f'{p}occraw'], keepdims=1))
+    _greater_zero(nodes, inits, f'{p}occraw', f'{p}occ', 0.0)
+    inits.append(numpy_helper.from_array(np.asarray(1.0, dtype=np.float32), name=f'{p}one'))
+    nodes.append(helper.make_node('Sub', [f'{p}one', f'{p}occ'], [f'{p}zero']))
+    zvec = np.zeros((1, 10, 1, 1), dtype=np.float32)
+    zvec[0, 0, 0, 0] = 1.0
+    inits.append(numpy_helper.from_array(zvec, name=f'{p}zvec'))
+    nodes.append(helper.make_node('Mul', [f'{p}zero', f'{p}zvec'], [f'{p}zadd']))
+    nodes.append(helper.make_node('Add', [f'{p}y', f'{p}zadd'], [f'{p}out']))
+    return f'{p}out'
+
+
 def _gravity_compact_subgraph(nodes: list[Any], inits: list[Any], h: int, w: int, direction: str, color: int | None = None) -> str:
     n, i = _slice_node('input', 'gx', [0, 0, 0, 0], [1, 10, h, w], [0, 1, 2, 3])
     nodes.append(n); inits.extend(i)
@@ -627,6 +676,75 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
                 f'ps{idx}',
             )
         nodes.append(helper.make_node('Identity', [cur], ['output']))
+    elif kind == 'panel_compare':
+        orientation = str(params['orientation'])
+        ph, pw = int(params['ph']), int(params['pw'])
+        predicate = str(params['predicate'])
+        active, bg = int(params['active']), int(params['bg'])
+
+        if orientation == 'vertical':
+            n, i = _slice_node('input', 'pa', [0, 0, 0, 0], [1, 10, ph, pw], [0, 1, 2, 3])
+            nodes.append(n); inits.extend(i)
+            n, i = _slice_node('input', 'pb', [0, 0, 0, pw + 1], [1, 10, ph, pw + 1 + pw], [0, 1, 2, 3])
+            nodes.append(n); inits.extend(i)
+        elif orientation == 'horizontal':
+            n, i = _slice_node('input', 'pa', [0, 0, 0, 0], [1, 10, ph, pw], [0, 1, 2, 3])
+            nodes.append(n); inits.extend(i)
+            n, i = _slice_node('input', 'pb', [0, 0, ph + 1, 0], [1, 10, ph + 1 + ph, pw], [0, 1, 2, 3])
+            nodes.append(n); inits.extend(i)
+        else:
+            raise ValueError(f'Unsupported panel orientation: {orientation}')
+
+        def slice_panel_channel(src: str, color: int, dst: str) -> None:
+            n, i = _slice_node(src, dst, [0, color, 0, 0], [1, color + 1, ph, pw], [0, 1, 2, 3])
+            nodes.append(n); inits.extend(i)
+
+        inits.append(numpy_helper.from_array(np.asarray(1.0, dtype=np.float32), name='pcone'))
+        if predicate in {'eq', 'neq'}:
+            nodes.append(helper.make_node('Mul', ['pa', 'pb'], ['pcmatch10']))
+            inits.append(_init('pcax', [1]))
+            nodes.append(helper.make_node('ReduceSum', ['pcmatch10', 'pcax'], ['pcsame'], keepdims=1))
+            if predicate == 'eq':
+                mask = 'pcsame'
+            else:
+                nodes.append(helper.make_node('Sub', ['pcone', 'pcsame'], ['pcdiff']))
+                mask = 'pcdiff'
+        else:
+            if predicate == 'colors':
+                ca, cb = int(params['color_a']), int(params['color_b'])
+                slice_panel_channel('pa', ca, 'pca')
+                slice_panel_channel('pb', cb, 'pcb')
+                nodes.append(helper.make_node('Mul', ['pca', 'pcb'], ['pcmask']))
+                mask = 'pcmask'
+            else:
+                slice_panel_channel('pa', 0, 'pcaz')
+                slice_panel_channel('pb', 0, 'pcbz')
+                nodes.append(helper.make_node('Sub', ['pcone', 'pcaz'], ['pcanz']))
+                nodes.append(helper.make_node('Sub', ['pcone', 'pcbz'], ['pcbnz']))
+                if predicate == 'both_zero':
+                    nodes.append(helper.make_node('Mul', ['pcaz', 'pcbz'], ['pcmask']))
+                elif predicate == 'left_zero_right_nonzero':
+                    nodes.append(helper.make_node('Mul', ['pcaz', 'pcbnz'], ['pcmask']))
+                elif predicate == 'left_nonzero_right_zero':
+                    nodes.append(helper.make_node('Mul', ['pcanz', 'pcbz'], ['pcmask']))
+                elif predicate == 'both_nonzero':
+                    nodes.append(helper.make_node('Mul', ['pcanz', 'pcbnz'], ['pcmask']))
+                else:
+                    raise ValueError(f'Unsupported panel predicate: {predicate}')
+                mask = 'pcmask'
+
+        avec = np.zeros((1, 10, 1, 1), dtype=np.float32)
+        avec[0, active, 0, 0] = 1.0
+        bvec = np.zeros((1, 10, 1, 1), dtype=np.float32)
+        bvec[0, bg, 0, 0] = 1.0
+        inits.append(numpy_helper.from_array(avec, name='pcav'))
+        inits.append(numpy_helper.from_array(bvec, name='pcbv'))
+        nodes.append(helper.make_node('Mul', [mask, 'pcav'], ['pcactive']))
+        nodes.append(helper.make_node('Sub', ['pcone', mask], ['pcinactive']))
+        nodes.append(helper.make_node('Mul', ['pcinactive', 'pcbv'], ['pcbg']))
+        nodes.append(helper.make_node('Add', ['pcactive', 'pcbg'], ['pcy']))
+        n, i = _pad_to_30('pcy', ph, pw)
+        nodes.append(n); inits.extend(i)
     elif kind == 'object_translate':
         r0, c0 = int(params['r0']), int(params['c0'])
         oh, ow = int(params['oh']), int(params['ow'])
@@ -668,6 +786,22 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
         nodes.append(n); inits.append(i)
         n, i = _pad_to_30('s', oh, ow)
         nodes.append(n); inits.extend(i)
+    elif kind == 'symmetry_full_canvas_direct':
+        axis = str(params['axis'])
+        if axis == 'horizontal':
+            n, i = _gather_node('input', 'output', 2, np.arange(29, -1, -1, dtype=np.int64))
+            nodes.append(n); inits.append(i)
+        elif axis == 'vertical':
+            n, i = _gather_node('input', 'output', 3, np.arange(29, -1, -1, dtype=np.int64))
+            nodes.append(n); inits.append(i)
+        elif axis == 'main_diag':
+            nodes.append(helper.make_node('Transpose', ['input'], ['output'], perm=[0, 1, 3, 2]))
+        elif axis == 'anti_diag':
+            nodes.append(helper.make_node('Transpose', ['input'], ['sfd_t'], perm=[0, 1, 3, 2]))
+            n, i = _gather_node('sfd_t', 'output', 2, np.arange(29, -1, -1, dtype=np.int64))
+            nodes.append(n); inits.append(i)
+        else:
+            raise ValueError(f'Unsupported direct symmetry axis: {axis}')
     elif kind in {'symmetry_completion', 'symmetry_copy'}:
         axis = str(params['axis'])
         bg = int(params.get('bg', 0))
@@ -740,6 +874,24 @@ def export_spatial_transform(params: Dict[str, Any], out_path: str | Path) -> No
         outn = _gravity_compact_subgraph(nodes, inits, h, w, direction, color=color)
         n, i = _pad_to_30(outn, h, w)
         nodes.append(n); inits.extend(i)
+    elif kind == 'gravity_compact_variable':
+        direction = str(params['direction'])
+        color = params.get('color')
+        min_n = int(params.get('min_n', 1))
+        max_n = int(params.get('max_n', 30))
+        if direction not in {'up', 'down'}:
+            raise ValueError(f'Unsupported gravity direction: {direction}')
+        terms = []
+        for nsize in range(min_n, max_n + 1):
+            outn = _gravity_compact_subgraph_prefixed(nodes, inits, 'input', nsize, nsize, direction, f'gv{nsize}_', color=color)
+            _active_square_indicator(nodes, inits, nsize, f'gvi{nsize}')
+            nodes.append(helper.make_node('Mul', [outn, f'gvi{nsize}'], [f'gvt{nsize}']))
+            terms.append(f'gvt{nsize}')
+        cur = terms[0]
+        for idx, term in enumerate(terms[1:], 1):
+            nodes.append(helper.make_node('Add', [cur, term], [f'gvsum{idx}']))
+            cur = f'gvsum{idx}'
+        nodes.append(helper.make_node('Identity', [cur], ['output']))
     elif kind == 'symmetry_square_variable':
         axis = str(params['axis'])
         bg = int(params.get('bg', 0))

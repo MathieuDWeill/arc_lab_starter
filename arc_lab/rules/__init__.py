@@ -1,5 +1,6 @@
 from arc_lab.rules.recolor import find_global_recolor
 from arc_lab.rules.geometric import find_fixed_crop, find_fixed_object_bbox, find_fixed_pad, find_shift, find_simple_geometric
+from arc_lab.rules.panel_compare import find_panel_compare
 from arc_lab.rules.objects import (
     find_bbox_fill_zero_nonzero,
     find_component_crop_largest_color,
@@ -10,6 +11,7 @@ from arc_lab.rules.objects import (
     find_fill_enclosed_holes,
     find_flood_fill_regions,
     find_gravity_compact_static,
+    find_gravity_compact_variable,
     find_object_bbox_crop,
     find_object_translate,
     find_pad_symmetry_pipeline,
@@ -32,6 +34,7 @@ from arc_lab.rules.same_size import (
 
 FINDERS = [
     find_global_recolor,
+    find_panel_compare,
     find_pad_symmetry_pipeline,
     find_component_crop_nonzero,
     find_component_crop_symmetry_nonzero,
@@ -44,6 +47,7 @@ FINDERS = [
     find_flood_fill_regions,
     find_component_recolor_singletons,
     find_gravity_compact_static,
+    find_gravity_compact_variable,
     find_bbox_fill_zero_nonzero,
     find_symmetry_copy_crop,
     find_symmetry_completion,

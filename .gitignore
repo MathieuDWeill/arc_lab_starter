@@ -1,5 +1,6 @@
 .DS_Store
 .venv/
+.aider-venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -14,3 +15,4 @@ report.csv
 submission.zip
 submissions/
 data/
+.aider*
